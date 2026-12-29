@@ -7,22 +7,182 @@
 #include <shellapi.h>
 
 enum { ID_ICON = 1, TRAY_MESSAGE = WM_APP + 1, ID_LEFT = 1, ID_RIGHT,
-       ID_EXIT, ID_TIMER, SHAKE_PIXELS = 8, SHAKE_MS = 450, CLICK_MS = 500 };
+       ID_EXIT, ID_TIMER, SHAKE_PIXELS = 8, SHAKE_MS = 450, ID_SAVE = 10, ID_RESET, ID_STATUS, ROW = 20 };
 static const wchar_t class_name[] = L"MouseTool.Tray.39FC166D";
 static NOTIFYICONDATAW icon;
 static UINT taskbar_created;
 static int mode;
 static wchar_t tip[100];
 
-static const wchar_t *bind_key(HWND window, int id, UINT key) {
-    if (RegisterHotKey(window, id, MOD_ALT | MOD_NOREPEAT, key))
-        return id == ID_LEFT ? L"Alt+2" : L"Alt+3";
-    if (RegisterHotKey(window, id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, key))
-        return id == ID_LEFT ? L"Ctrl+Alt+2" : L"Ctrl+Alt+3";
-    return NULL;
+typedef struct { UINT mods, key, ms; } Binding;
+typedef struct { Binding button[2]; } Settings;
+static const Settings defaults = {{{MOD_ALT, '2', 500}, {MOD_ALT, '3', 500}}};
+static Settings active;
+static BOOL registered;
+static HFONT font;
+static const wchar_t path[] = L"Software\\xyfergus\\mouseTool";
+static const wchar_t *mod_names[] = {
+    L"无", L"Alt", L"Ctrl", L"Ctrl+Alt", L"Shift", L"Alt+Shift", L"Ctrl+Shift", L"Ctrl+Alt+Shift"
+};
+enum { KEY_COUNT = 10 + 26 + 11 };
+
+static UINT key_code(unsigned index) {
+    if (index < 10) return '0' + index;
+    if (index < 36) return 'A' + index - 10;
+    if (index < KEY_COUNT) return VK_F1 + index - 36;
+    return 0;
 }
 
-static void show_help(HWND window) {
+static void key_label(UINT key, wchar_t *label) {
+    if (key >= VK_F1) wsprintfW(label, L"F%u", key - VK_F1 + 1);
+    else wsprintfW(label, L"%c", key);
+}
+
+static BOOL valid(Binding b) {
+    if (b.mods >= ARRAYSIZE(mod_names) || b.ms < 20 || b.ms > 60000) return FALSE;
+    if (b.key >= VK_F1 && b.key <= VK_F11) return TRUE;
+    return (b.mods & (MOD_ALT | MOD_CONTROL)) &&
+           ((b.key >= '0' && b.key <= '9') || (b.key >= 'A' && b.key <= 'Z'));
+}
+
+static BOOL same_key(Settings s) {
+    return s.button[0].mods == s.button[1].mods && s.button[0].key == s.button[1].key;
+}
+
+static BOOL load_settings(Settings *s) {
+    DWORD size = sizeof(*s);
+    return RegGetValueW(HKEY_CURRENT_USER, path, L"Settings", RRF_RT_REG_BINARY,
+                        NULL, s, &size) == ERROR_SUCCESS && size == sizeof(*s) &&
+           valid(s->button[0]) && valid(s->button[1]) && !same_key(*s);
+}
+
+static void unbind(HWND w) {
+    UnregisterHotKey(w, ID_LEFT);
+    UnregisterHotKey(w, ID_RIGHT);
+    registered = FALSE;
+}
+
+static BOOL bind_settings(HWND w, Settings s, BOOL fallback) {
+    wchar_t names[2][32];
+    for (int i = 0; i < 2; ++i) {
+        Binding *b = &s.button[i];
+        if (!RegisterHotKey(w, ID_LEFT+i, b->mods | MOD_NOREPEAT, b->key)) {
+            b->mods |= MOD_CONTROL;
+            if (!fallback || !RegisterHotKey(w, ID_LEFT+i, b->mods | MOD_NOREPEAT, b->key)) {
+                unbind(w);
+                return FALSE;
+            }
+        }
+        wchar_t key[8];
+        key_label(b->key, key);
+        wsprintfW(names[i], L"%s%s%s", b->mods ? mod_names[b->mods] : L"", b->mods ? L"+" : L"", key);
+    }
+    active = s;
+    registered = TRUE;
+    wsprintfW(tip, L"左键 %s · %u ms   /   右键 %s · %u ms",
+              names[0], s.button[0].ms, names[1], s.button[1].ms);
+    return TRUE;
+}
+
+static void set_mode(HWND window, int new_mode);
+static void fill_fields(HWND w, Settings s) {
+    for (int i = 0; i < 2; ++i) {
+        int id = ROW + i*3;
+        Binding b = s.button[i];
+        SendDlgItemMessageW(w, id, CB_SETCURSEL, b.mods, 0);
+        for (unsigned k = 0; k < KEY_COUNT; ++k)
+            if (key_code(k) == b.key) SendDlgItemMessageW(w, id+1, CB_SETCURSEL, k, 0);
+        SetDlgItemInt(w, id+2, b.ms, FALSE);
+    }
+}
+
+static void save_settings(HWND w) {
+    Settings next;
+    for (int i = 0; i < 2; ++i) {
+        int id = ROW + i*3;
+        UINT k = SendDlgItemMessageW(w, id+1, CB_GETCURSEL, 0, 0);
+        UINT mods = SendDlgItemMessageW(w, id, CB_GETCURSEL, 0, 0);
+        wchar_t input[16];
+        GetDlgItemTextW(w, id+2, input, ARRAYSIZE(input));
+        UINT ms = GetDlgItemInt(w, id+2, NULL, FALSE);
+        for (int j = 0; input[j]; ++j)
+            if (input[j] < L'0' || input[j] > L'9') ms = 0;
+        if (ms < 20 || ms > 60000) {
+            SetDlgItemTextW(w, ID_STATUS, L"间隔请输入 20 到 60000 之间的整数（毫秒）。");
+            SetFocus(GetDlgItem(w, id+2));
+            return;
+        }
+        next.button[i] = (Binding){mods, key_code(k), ms};
+        if (!valid(next.button[i])) {
+            SetDlgItemTextW(w, ID_STATUS, L"字母和数字请搭配 Ctrl 或 Alt。F1–F11 可以单独使用。");
+            return;
+        }
+    }
+    if (same_key(next)) {
+        SetDlgItemTextW(w, ID_STATUS, L"左右键不能使用相同的快捷键。");
+        return;
+    }
+    Settings old = active;
+    BOOL had_keys = registered;
+    unbind(w);
+    const wchar_t *error = NULL;
+    if (!bind_settings(w, next, FALSE))
+        error = L"快捷键已被占用，请换一组。原设置仍有效。";
+    else if (RegSetKeyValueW(HKEY_CURRENT_USER, path, L"Settings", REG_BINARY,
+                             &next, sizeof(next)) != ERROR_SUCCESS)
+        error = L"无法保存到当前用户的注册表。原设置仍有效。";
+    if (error) {
+        unbind(w);
+        if (!had_keys || !bind_settings(w, old, FALSE)) {
+            active = old;
+            lstrcpyW(tip, L"鼠标连点 · 快捷键未启用");
+            error = L"保存失败，快捷键未启用。请更换组合并重新保存。";
+        }
+    }
+    set_mode(w, 0);
+    SetDlgItemTextW(w, ID_STATUS, error ? error : L"已保存并生效。关闭窗口后仍可使用快捷键。");
+}
+
+static HWND control(HWND w, const wchar_t *cls, const wchar_t *text, DWORD style,
+                    int id, int x, int y, int width, int height) {
+    HWND c = CreateWindowW(cls, text, WS_CHILD | WS_VISIBLE | style, x,y,width,height,
+                           w, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
+    if (c) SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+    return c;
+}
+
+static BOOL create_fields(HWND w) {
+    font = CreateFontW(-16,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
+                       CLEARTYPE_QUALITY,0,L"Microsoft YaHei UI");
+    control(w,L"STATIC",L"组合键",0,0,100,20,150,24);
+    control(w,L"STATIC",L"按键",0,0,262,20,78,24);
+    control(w,L"STATIC",L"间隔（毫秒）",0,0,358,20,120,24);
+    for (int i = 0; i < 2; ++i) {
+        int y = 52 + i*44, id = ROW + i*3;
+        DWORD combo = WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL;
+        control(w,L"STATIC",i ? L"右键" : L"左键",0,0,24,y+3,70,24);
+        HWND mods = control(w,L"COMBOBOX",L"",combo,id,100,y,150,260);
+        HWND key = control(w,L"COMBOBOX",L"",combo,id+1,262,y,82,300);
+        HWND ms = control(w,L"EDIT",L"",WS_TABSTOP|WS_BORDER|ES_NUMBER|ES_CENTER,id+2,358,y,112,26);
+        if (!mods || !key || !ms) return FALSE;
+        SendMessageW(ms, EM_SETLIMITTEXT, 9, 0);
+        for (unsigned j = 0; j < ARRAYSIZE(mod_names); ++j)
+            SendMessageW(mods, CB_ADDSTRING, 0, (LPARAM)mod_names[j]);
+        for (unsigned j = 0; j < KEY_COUNT; ++j) {
+            wchar_t label[8];
+            key_label(key_code(j), label);
+            SendMessageW(key, CB_ADDSTRING, 0, (LPARAM)label);
+        }
+    }
+    control(w,L"STATIC",L"间隔范围 20–60000 毫秒，1000 毫秒为 1 秒。\r\n再按同一快捷键或轻晃鼠标停止，单击托盘图标打开设置。",
+            0,0,24,144,454,55);
+    control(w,L"STATIC",L"",0,ID_STATUS,24,206,454,44);
+    return control(w,L"BUTTON",L"恢复默认",WS_TABSTOP,ID_RESET,24,254,110,34) &&
+           control(w,L"BUTTON",L"保存并应用",WS_TABSTOP|BS_DEFPUSHBUTTON,ID_SAVE,336,254,134,34);
+}
+
+static void show_settings(HWND window) {
+    set_mode(window, 0);
     ShowWindow(window, SW_RESTORE);
     SetForegroundWindow(window);
 }
@@ -91,13 +251,14 @@ static void timer_tick(HWND window) {
         set_mode(window, 0);
         return;
     }
-    if ((GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_CONTROL)) & 0x8000) { next_click = 0; return; }
+    if ((GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT)) & 0x8000) { next_click = 0; return; }
     if (now < next_click) return;
     if (!click_mouse(mode)) {
         set_mode(window, 0);
         return;
     }
-    next_click = now - next_click >= CLICK_MS ? now + CLICK_MS : next_click + CLICK_MS;
+    UINT interval = active.button[mode - ID_LEFT].ms;
+    next_click = now - next_click >= interval ? now + interval : next_click + interval;
 }
 
 static void tray_menu(HWND window) {
@@ -118,27 +279,50 @@ static void tray_menu(HWND window) {
 static LRESULT CALLBACK handle_message(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == taskbar_created && taskbar_created) { add_icon(); return 0; }
     switch (msg) {
+        case WM_COMMAND:
+            switch (LOWORD(wp)) {
+                case ID_SAVE:
+                case IDOK:
+                    save_settings(window);
+                    return 0;
+                case ID_RESET:
+                    fill_fields(window, defaults);
+                    SetDlgItemTextW(window, ID_STATUS, L"点击“保存并应用”后恢复默认设置。");
+                    return 0;
+                case IDCANCEL:
+                    PostMessageW(window, WM_CLOSE, 0, 0);
+                    return 0;
+            }
+            if (LOWORD(wp) >= ROW && (HIWORD(wp) == EN_CHANGE || HIWORD(wp) == CBN_SELCHANGE))
+                SetDlgItemTextW(window, ID_STATUS, L"修改尚未保存。");
+            return 0;
         case WM_CLOSE:
+            fill_fields(window, active);
+            SetDlgItemTextW(window, ID_STATUS, tip);
             ShowWindow(window, SW_HIDE);
             return 0;
         case WM_APP + 2:
-            show_help(window);
+            show_settings(window);
             return 0;
         case WM_HOTKEY:
+            if (!registered || (wp != ID_LEFT && wp != ID_RIGHT)) return 0;
+            if (IsWindowVisible(window)) {
+                fill_fields(window, active);
+                SetDlgItemTextW(window, ID_STATUS, tip);
+            }
             ShowWindow(window, SW_HIDE);
-            if (wp == ID_LEFT || wp == ID_RIGHT) set_mode(window, mode == (int)wp ? 0 : (int)wp);
+            set_mode(window, mode == (int)wp ? 0 : (int)wp);
             return 0;
         case WM_TIMER:
             if (wp == ID_TIMER) timer_tick(window);
             return 0;
         case TRAY_MESSAGE:
-            if (lp == WM_LBUTTONUP) show_help(window);
+            if (lp == WM_LBUTTONUP) show_settings(window);
             if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) tray_menu(window);
             return 0;
         case WM_DESTROY:
             KillTimer(window, ID_TIMER);
-            UnregisterHotKey(window, ID_LEFT);
-            UnregisterHotKey(window, ID_RIGHT);
+            unbind(window);
             Shell_NotifyIconW(NIM_DELETE, &icon);
             PostQuitMessage(0);
             return 0;
@@ -164,7 +348,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR args, int show
         CloseHandle(lock);
         return 0;
     }
-    // Let Windows scale the fixed-size help window for high DPI.
+    // Let Windows scale the fixed-size settings window for high DPI.
     WNDCLASSW wc = {0};
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
@@ -173,8 +357,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR args, int show
     wc.hInstance = instance;
     wc.lpszClassName = class_name;
     if (!RegisterClassW(&wc)) return 1;
-    HWND window = CreateWindowW(class_name, L"鼠标连点", WS_CAPTION | WS_SYSMENU,
-                                CW_USEDEFAULT, CW_USEDEFAULT, 480, 230,
+    RECT rect = {0,0,496,310};
+    AdjustWindowRect(&rect, WS_CAPTION | WS_SYSMENU, FALSE);
+    HWND window = CreateWindowW(class_name, L"鼠标连点 · 设置", WS_CAPTION | WS_SYSMENU,
+                                CW_USEDEFAULT, CW_USEDEFAULT, rect.right-rect.left, rect.bottom-rect.top,
                                 NULL, NULL, instance, NULL);
     if (!window) return 1;
     icon.cbSize = sizeof(icon);
@@ -186,37 +372,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR args, int show
                             GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED);
 
     taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
-    const wchar_t *error = NULL;
-    const wchar_t *left = bind_key(window, ID_LEFT, '2');
-    const wchar_t *right = bind_key(window, ID_RIGHT, '3');
-    if (!left || !right) {
-        error = !left ? L"左键快捷键 Alt+2 和 Ctrl+Alt+2 均不可用，请关闭占用快捷键的软件后重试。"
-                      : L"右键快捷键 Alt+3 和 Ctrl+Alt+3 均不可用，请关闭占用快捷键的软件后重试。";
-    } else {
-        wsprintfW(tip, L"鼠标连点 · %s 左键 / %s 右键", left, right);
-        lstrcpyW(icon.szTip, tip);
-        wchar_t help[256];
-        wsprintfW(help, L"左键连点    %s    /    右键连点    %s\r\n\r\n"
-                        L"每 0.5 秒点击一次，再按同一快捷键或轻晃鼠标停止。\r\n\r\n"
-                        L"关闭此窗口后仍在后台运行。双击程序可再看说明。\r\n"
-                        L"右键点击任务栏托盘图标，选择“退出”可彻底关闭。", left, right);
-        HWND label = CreateWindowW(L"STATIC", help, WS_CHILD | WS_VISIBLE,
-                                    20, 18, 430, 165, window, NULL, instance, NULL);
-        if (!label) error = L"无法显示快捷键说明。";
-        else if (!add_icon()) error = L"无法添加托盘图标，请在任务栏可用后重试。";
-        else SendMessageW(label, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
-    }
-    if (error) {
-        MessageBoxW(NULL, error, L"鼠标连点", MB_ICONERROR | MB_SETFOREGROUND);
+    if (!create_fields(window) || !add_icon()) {
+        MessageBoxW(NULL, L"无法创建设置窗口或托盘图标。", L"鼠标连点", MB_ICONERROR);
         DestroyWindow(window);
         return 1;
     }
-    show_help(window);
+    BOOL loaded = load_settings(&active);
+    if (!loaded) active = defaults;
+    if (!bind_settings(window, active, !loaded))
+        lstrcpyW(tip, L"快捷键被占用，连点未启用。请更换快捷键并保存。");
+    fill_fields(window, active);
+    SetDlgItemTextW(window, ID_STATUS, tip);
+    show_settings(window);
     MSG message;
     while (GetMessageW(&message, NULL, 0, 0) > 0) {
+        if (IsWindowVisible(window) && IsDialogMessageW(window, &message)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+    DeleteObject(font);
     CloseHandle(lock);
     return 0;
 }
