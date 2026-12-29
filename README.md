@@ -2,6 +2,14 @@
 
 一个用 C 和 Win32 API 写的 Windows 托盘工具。按下快捷键并松开 Alt 后，程序会在鼠标当前位置每 0.5 秒点击一次。
 
+## 下载
+
+**[直接下载最新版 mouse-clicker.exe（Windows 64 位）](https://github.com/xyfergus/mouseTool/releases/latest/download/mouse-clicker.exe)** · [查看所有版本](https://github.com/xyfergus/mouseTool/releases)
+
+无需安装，双击即可运行。更新前请先右键单击托盘中的旧版图标，选择“退出”。
+
+## 使用方法
+
 | 快捷键（主键盘数字行） | 功能 | 快捷键被占用时自动改用 |
 | --- | --- | --- |
 | Alt + 2 | 开启或停止左键连点 | Ctrl + Alt + 2 |
@@ -20,7 +28,7 @@
 .\build\mouse-clicker.exe
 ```
 
-程序只允许同时运行一个实例。更新前请从托盘退出旧版。
+程序只允许同时运行一个实例。
 
 ## 许可证
 
